@@ -1,4 +1,4 @@
-# fanyi
+# zimin-fanyi
 
 ## 介绍
 
@@ -28,7 +28,7 @@ fanyi-enable: 开启划词翻译
 
 ## 开发
 
-你也可根据自己需求修改插件 [插件 github 地址](https://github.com/wangrongding/fanyi)
+你也可根据自己需求修改插件 [插件 github 地址](https://github.com/ZiminCN/fanyi)
 
 ---
 

@@ -178,7 +178,7 @@ vsce package
 
 创建完毕后, 你需要生产一个 token
 
-https://dev.azure.com/wangrongding/_usersSettings/tokens
+https://dev.azure.com/ZiminCN/_usersSettings/tokens
 
 ![](https://assets.fedtop.com/picbed/202202070225731.jpg)  
 ![](https://assets.fedtop.com/picbed/202202070226617.jpg)  
@@ -193,5 +193,5 @@ https://dev.azure.com/wangrongding/_usersSettings/tokens
 
 ## 相关链接
 
-- https://dev.azure.com/wangrongding
+- https://dev.azure.com/ZiminCN
 - http://www.ay1.cc/article/1672711468011642427.html

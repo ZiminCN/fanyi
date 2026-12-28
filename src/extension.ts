@@ -1,167 +1,124 @@
-// 模块vscode包含 vscode 的扩展性API
 import * as vscode from "vscode";
-const querystring = require("querystring");
-const http = require("http");
+const https = require("https");
 
 // 全局开关
 let isEnabled = true;
-// 当你的扩展被激活时，这个方法被调用
-// 扩展功能在第一次执行命令时就被激活
+
+const CACHE_TTL = 10 * 60 * 1000;
+const cache = new Map<string, { at: number; out: string }>();
+const inflight = new Map<string, Promise<string>>();
+
 export function activate(context: vscode.ExtensionContext) {
-  // 当你的扩展被激活时，这行代码将只被执行一次
   console.log("Congratulations,扩展 fanyi 已经激活!");
 
-  //注册hover事件
-  vscode.languages.registerHoverProvider("*", {
-    provideHover: handleSelectTextHover,
-  });
-
-  // 关闭翻译功能命令
-  let disable = vscode.commands.registerCommand("fanyi-disable", () => {
-    vscode.window.showInformationMessage("关闭了翻译功能");
-    isEnabled = false;
-  });
-  // 开启翻译功能命令
-  let enable = vscode.commands.registerCommand("fanyi-enable", () => {
-    vscode.window.showInformationMessage("开启了翻译功能");
-    isEnabled = true;
-  });
-
-  //文本编辑器命令与普通命令不同，它们仅在有被编辑器被激活时调用才生效，此外，这个命令可以访问到当前活动编辑器textEditor
-  let editorCommand = vscode.commands.registerTextEditorCommand("editorCommand", (textEditor, edit) => {
-    console.log(textEditor, edit);
-  });
-  context.subscriptions.push(disable, enable, editorCommand);
+  context.subscriptions.push(
+    vscode.languages.registerHoverProvider("*", {
+      provideHover: handleSelectTextHover,
+    }),
+    vscode.commands.registerCommand("fanyi-disable", () => {
+      isEnabled = false;
+      vscode.window.showInformationMessage("关闭了翻译功能");
+    }),
+    vscode.commands.registerCommand("fanyi-enable", () => {
+      isEnabled = true;
+      vscode.window.showInformationMessage("开启了翻译功能");
+    }),
+    vscode.commands.registerTextEditorCommand("editorCommand", (textEditor) => {
+      console.log(textEditor);
+    })
+  );
 }
 
-//hover事件
 async function handleSelectTextHover(document: vscode.TextDocument, position: vscode.Position) {
   if (!isEnabled) return;
   const editor = vscode.window.activeTextEditor;
-  const selection = editor?.selection;
-  // No open text editor or no selection
-  if (!editor || !selection || !selection.contains(position)) return;
-  const text = editor.document.getText(selection);
-  if (text) {
-    console.log("🚀🚀🚀 / text", text, selection);
-    let res = (await translation(text)) as any;
-    let content = formatText(res);
-    const markdownString = new vscode.MarkdownString();
-    markdownString.appendMarkdown(content);
-    markdownString.supportHtml = true;
-    markdownString.isTrusted = true;
-    return new vscode.Hover(markdownString);
+  if (!editor || editor.document !== document) return;
+
+  const selection = editor.selection;
+  let text = "";
+  if (!selection.isEmpty && selection.contains(position)) {
+    text = document.getText(selection);
+  } else if (selection.isEmpty) {
+    const range = document.getWordRangeAtPosition(position);
+    if (range) text = document.getText(range);
+  }
+  text = text.trim();
+  if (!text) return;
+
+  const md = new vscode.MarkdownString();
+  try {
+    const [out, dict] = await Promise.all([translate(text), lookupDict(text)]);
+    if (dict) md.appendMarkdown(`**释义:**  \n${escapeMd(dict)}\n\n`);
+    md.appendMarkdown(`**翻译:**  \n${escapeMd(out)}`);
+  } catch (e: any) {
+    md.appendMarkdown(`**翻译失败:** ${escapeMd(String(e?.message ?? e))}`);
+  }
+  return new vscode.Hover(md);
+}
+
+function translate(text: string): Promise<string> {
+  const hit = cache.get(text);
+  if (hit && Date.now() - hit.at < CACHE_TTL) return Promise.resolve(hit.out);
+  const pending = inflight.get(text);
+  if (pending) return pending;
+
+  const to = /[一-鿿]/.test(text) ? "en" : "zh-CN";
+  const url =
+    "https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto" +
+    `&tl=${to}&format=text&q=${encodeURIComponent(text)}`;
+
+  const p = fetchJson(url)
+    .then((data) => {
+      const out = Array.isArray(data?.[0]) ? String(data[0][0] ?? "") : "";
+      if (!out) throw new Error("接口返回为空");
+      cache.set(text, { at: Date.now(), out });
+      return out;
+    })
+    .finally(() => inflight.delete(text));
+  inflight.set(text, p);
+  return p;
+}
+
+async function lookupDict(text: string): Promise<string> {
+  if (/\s/.test(text) || text.length > 32) return "";
+  try {
+    const d = await fetchJson(`https://dict.youdao.com/jsonapi?q=${encodeURIComponent(text)}`, 3000);
+    const w = d?.ec?.word?.[0];
+    if (!w) return "";
+    const lines: string[] = [];
+    if (w.usphone || w.ukphone) lines.push(`美 [${w.usphone ?? ""}] 英 [${w.ukphone ?? ""}]`);
+    for (const t of w.trs ?? []) {
+      const i = t?.tr?.[0]?.l?.i?.[0];
+      if (i) lines.push(String(i));
+    }
+    return lines.join("  \n");
+  } catch {
+    return "";
   }
 }
 
-// 请求翻译
-function translation(text: string) {
-  let query = querystring.escape(
-    text
-      .replace(/([A-Z])/g, " $1")
-      .replace(/-/g, " ")
-      .toLowerCase()
-  );
-  let options = `http://aidemo.youdao.com/trans?q=${query}&&from=Auto&&to=Auto`;
-
+function fetchJson(url: string, timeoutMs = 5000): Promise<any> {
   return new Promise((resolve, reject) => {
-    // 处理响应的回调函数
-    function callback(response: any) {
-      response.setEncoding("utf-8");
-      // 不断更新数据
-      response.on("data", function (data: any) {
-        let result = JSON.parse(data);
-        resolve(result);
+    const req = https.get(url, { timeout: timeoutMs }, (res: any) => {
+      let body = "";
+      res.setEncoding("utf-8");
+      res.on("data", (c: string) => (body += c));
+      res.on("end", () => {
+        if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
+        try {
+          resolve(JSON.parse(body));
+        } catch {
+          reject(new Error("返回内容不是 JSON"));
+        }
       });
-
-      response.on("end", function () {});
-    }
-    // 向服务端发送请求
-    let req = http.request(options, callback);
-    req.end();
+    });
+    req.on("timeout", () => req.destroy(new Error("请求超时")));
+    req.on("error", reject);
   });
 }
 
-// 格式化翻译结果
-function formatText(res: any) {
-  let content = "### 翻译：\n";
-  let phonetic = "**发音:**  \n";
-  let explains = "**翻译:**  \n";
-  let webTrans = "**网络释义:**";
-  let machineTrans = `  \n**机器翻译:** ${res.translation || ""}  \n`;
-  let footer = `\n
-<p align="center">
-  <a href="https://github.com/wangrongding" target="_blank" rel="noopener noreferrer">
-    Follow me on github
-  </a>
-</p>
-\n`;
-  // console.log("🚀🚀🚀 / res", res);
-  // console.log("🚀🚀🚀 / phonetic", res.basic.phonetic);
-
-  if (res.basic) {
-    phonetic = `**发音:** ${res.basic.phonetic ? "[ " + res.basic.phonetic + " ]" : "无"}  \n`;
-    explains = `**翻译:**  \n${res.basic.explains ? res.basic.explains.join("  \n") : "无"}  \n`;
-  }
-
-  if (res.web) {
-    for (let i = 0; i < res.web.length; i++) {
-      webTrans += `  \n${i + 1}: ${res.web[i].key}  \n${res.web[i].value.join(",")}`;
-    }
-  }
-  return content + phonetic + explains + webTrans + machineTrans + footer;
+function escapeMd(s: string) {
+  return s.replace(/([\\`*_{}\[\]()#+\-.!<>|~])/g, "\\$1");
 }
 
-// 替换文本
-function replaceText() {
-  // 替换文本
-  // editor.edit((eb) => {
-  //   eb.replace(new vscode.Range(0, 0, 0, 0), `"文本"`);
-  // });
-}
-
-// 插入文本
-function insertText() {
-  // 插入文本
-  // editor.edit((eb) => {
-  //   eb.insert(editor.document.positionAt(0), `"文本"`);
-  // });
-}
-
-// 通过 webview 显示内容
-function showWebView() {
-  // Create a webview panel
-  const panel = vscode.window.createWebviewPanel("markdownPreview", "Markdown Preview", vscode.ViewColumn.Two, {});
-
-  // Create a Markdown string with custom text color
-  const markdown = new vscode.MarkdownString("**Text:**\n\n");
-  markdown.appendMarkdown("\n\n");
-  markdown.appendMarkdown("<span style=\"color:red\">Custom Text Color</span>");
-
-  // Set the HTML content of the webview panel
-  panel.webview.html = markdown.value;
-}
-
-//执行命令
-function executeCommand() {
-  // 命令都是返回一个类似于Promise的Thenable对象，如果发现api里面返回的是这个对象，说明这个方法不是直接返回结果的。
-  vscode.commands.executeCommand("test-command", "editorCommand").then(result => {
-    console.log("命令结果", result);
-  });
-
-  // 如何在VS代码中打开新文件夹的示例
-  let uri = vscode.Uri.file("/some/path/to/folder");
-  vscode.commands.executeCommand("vscode.openFolder", uri).then(success => {
-    console.log(success);
-  });
-}
-
-// 获取所有命令
-function getCommands() {
-  vscode.commands.getCommands().then(allCommands => {
-    console.log("所有命令：", allCommands);
-  });
-}
-
-// 当扩展禁用时触发
 export function deactivate() {}
